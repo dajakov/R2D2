@@ -27,6 +27,10 @@
 #include "ili9341.h"
 #include "ili9341_gfx.h"
 #include "bmp.h"
+
+#include <string.h>
+#include <stdlib.h>
+#include <stdint.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -40,6 +44,9 @@
 #define SECTOR_RIGHT 1;
 #define SECTOR_BOTTOM 2;
 #define SECTOR_LEFT 3;
+
+#define COMMAND_FRAME_SIZE  10U
+#define USB_QUEUE_SIZE      8U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -78,7 +85,6 @@ uint32_t indx;
 
 uint8_t speed;
 volatile uint8_t uartRxData[10];
-bool uartReceiveEvent;
 
 int8_t joystickX;
 int8_t joystickY;
@@ -98,6 +104,20 @@ uint16_t lastPointerPositionRight = 1;
 int8_t lastPointerPositionDirectionRight;
 
 bool websocketConnected;
+
+/* USB CDC receive queue */
+static uint8_t usbRxQueue[USB_QUEUE_SIZE][COMMAND_FRAME_SIZE];
+
+static volatile uint8_t usbQueueHead = 0;
+static volatile uint8_t usbQueueTail = 0;
+
+static uint8_t usbRxAssembly[COMMAND_FRAME_SIZE];
+static uint8_t usbRxAssemblyIndex = 0;
+
+static volatile uint32_t usbRxDroppedFrames = 0;
+
+/* UART receive event should be volatile */
+volatile bool uartReceiveEvent = false;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -280,6 +300,147 @@ void update_battery_indicator(uint8_t battery_level){
 		ili9341_fill_rect(_lcd, ILI9341_RED, 165, 157, 30, 19);
 	}
 }
+
+void USB_CommandRxCallback(uint8_t *data, uint32_t length)
+{
+    for (uint32_t i = 0; i < length; i++)
+    {
+        usbRxAssembly[usbRxAssemblyIndex++] = data[i];
+
+        if (usbRxAssemblyIndex >= COMMAND_FRAME_SIZE)
+        {
+            uint8_t nextHead = (usbQueueHead + 1U) % USB_QUEUE_SIZE;
+
+            if (nextHead != usbQueueTail)
+            {
+                memcpy(
+                    usbRxQueue[usbQueueHead],
+                    usbRxAssembly,
+                    COMMAND_FRAME_SIZE
+                );
+
+                usbQueueHead = nextHead;
+            }
+            else
+            {
+                /* Queue full: discard newest frame */
+                usbRxDroppedFrames++;
+            }
+
+            usbRxAssemblyIndex = 0;
+        }
+    }
+}
+
+static void ProcessCommandFrame(const uint8_t frame[COMMAND_FRAME_SIZE])
+{
+    char command[COMMAND_FRAME_SIZE + 1];
+
+    memcpy(command, frame, COMMAND_FRAME_SIZE);
+    command[COMMAND_FRAME_SIZE] = '\0';
+
+    /*
+     * Joystick command:
+     * M + X (4 characters) + Y (5 characters)
+     */
+    if (command[0] == 'M')
+    {
+        char xBuffer[5] = {0};
+        char yBuffer[6] = {0};
+
+        memcpy(xBuffer, &command[1], 4);
+        memcpy(yBuffer, &command[5], 5);
+
+        long x = strtol(xBuffer, NULL, 10);
+        long y = strtol(yBuffer, NULL, 10);
+
+        if (x < -127 || x > 127 || y < -127 || y > 127)
+        {
+            return;
+        }
+
+        joystickX = (int8_t)x;
+        joystickY = (int8_t)y;
+
+        float magnitude = sqrtf(
+            (float)joystickX * joystickX +
+            (float)joystickY * joystickY
+        );
+
+        speed = (uint8_t)(
+            0.393700787f * magnitude + 50.0f
+        );
+
+        if (speed > 100)
+        {
+            speed = 100;
+        }
+
+        uint8_t joystickXpos =
+            (joystickX < 0) ? -joystickX : joystickX;
+
+        uint8_t joystickYpos =
+            (joystickY < 0) ? -joystickY : joystickY;
+
+        float differentialDriveFactor =
+            calculate_differential_drive_factor(
+                joystickXpos,
+                joystickYpos
+            );
+
+        int8_t sector = get_joystick_sector(
+            joystickXpos,
+            joystickYpos
+        );
+
+        calculate_pwm_values(
+            sector,
+            differentialDriveFactor
+        );
+
+        TxDataDriveLeft[3] = pwmDutyCycleLeft;
+        TxDataDriveRight[3] = pwmDutyCycleRight;
+
+        HAL_FDCAN_AddMessageToTxFifoQ(
+            &hfdcan2,
+            &TxHeaderDriveLeft,
+            TxDataDriveLeft
+        );
+
+        HAL_Delay(2);
+
+        HAL_FDCAN_AddMessageToTxFifoQ(
+            &hfdcan2,
+            &TxHeaderDriveRight,
+            TxDataDriveRight
+        );
+    }
+
+    else if (command[0] == 'L')
+    {
+        /* Reserved for left command */
+    }
+
+    else if (command[0] == 'R')
+    {
+        /* Reserved for right command */
+    }
+
+    else if (command[0] == 'S')
+    {
+        /* Reserved for stop command */
+    }
+
+    else if (strncmp(command, "!connect", 8) == 0)
+    {
+        websocketConnected = false;
+    }
+
+    else if (strncmp(command, "connect", 7) == 0)
+    {
+        websocketConnected = true;
+    }
+}
 /* USER CODE END 0 */
 
 /**
@@ -414,50 +575,55 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-	   if(uartReceiveEvent){
-		   if(uartRxData[0] == 'M'){
-			   joystickX = atoi((uint8_t *)&uartRxData[1]);
-			   joystickY = atoi((uint8_t *)&uartRxData[5]);
+	  /* Process UART command */
+	  if (uartReceiveEvent)
+	  {
+		  uint8_t uartFrame[COMMAND_FRAME_SIZE];
 
-			   speed = 0.393700787 * (float)sqrt(joystickX * joystickX + joystickY * joystickY) + 50.0;
-			   if(speed > 100){
-				   speed = 100;
-			   }
+		  __disable_irq();
 
-			   uint8_t joystickXpos = (joystickX < 0) ? -joystickX : joystickX;
-			   uint8_t joystickYpos = (joystickY < 0) ? -joystickY : joystickY;
-			   float differentialDriveFactor = calculate_differential_drive_factor(joystickXpos, joystickYpos);
-			   int8_t sector = get_joystick_sector(joystickXpos, joystickYpos);
-			   calculate_pwm_values(sector, differentialDriveFactor);
+		  memcpy(
+			  uartFrame,
+			  (const void *)uartRxData,
+			  COMMAND_FRAME_SIZE
+		  );
 
-			   TxDataDriveLeft[3] = pwmDutyCycleLeft;
-			   TxDataDriveRight[3] = pwmDutyCycleRight;
+		  uartReceiveEvent = false;
 
-			   HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan2, &TxHeaderDriveLeft, TxDataDriveLeft);
-			   HAL_Delay(2);
-			   HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan2, &TxHeaderDriveRight, TxDataDriveRight);
-		   }
-		   else if(uartRxData[0] == 'L'){
+		  __enable_irq();
 
-		   }
-		   else if(uartRxData[0] == 'R'){
+		  ProcessCommandFrame(uartFrame);
 
-		   }
-		   else if(uartRxData[0] == 'S'){
+		  /* Restart UART DMA reception */
+		  HAL_UART_Receive_DMA(
+			  &huart1,
+			  (uint8_t *)uartRxData,
+			  sizeof(uartRxData)
+		  );
+	  }
 
-		   }
-		   else if(strstr(uartRxData, 'connect')){
-			   if(uartRxData[0] == '!'){
-				   websocketConnected = false;
-			   }
-			   else{
-				   websocketConnected = true;
-			   }
-		   }
-		   uartReceiveEvent = false;
-	   }
+	  /* Process USB CDC commands */
+	  while (usbQueueTail != usbQueueHead)
+	  {
+		  uint8_t usbFrame[COMMAND_FRAME_SIZE];
 
-	   display_telemetry();
+		  __disable_irq();
+
+		  memcpy(
+			  usbFrame,
+			  usbRxQueue[usbQueueTail],
+			  COMMAND_FRAME_SIZE
+		  );
+
+		  usbQueueTail =
+			  (usbQueueTail + 1U) % USB_QUEUE_SIZE;
+
+		  __enable_irq();
+
+		  ProcessCommandFrame(usbFrame);
+	  }
+
+	  display_telemetry();
 
     /* USER CODE END WHILE */
 
@@ -535,7 +701,7 @@ static void MX_FDCAN2_Init(void)
   hfdcan2.Init.AutoRetransmission = DISABLE;
   hfdcan2.Init.TransmitPause = DISABLE;
   hfdcan2.Init.ProtocolException = DISABLE;
-  hfdcan2.Init.NominalPrescaler = 100;
+  hfdcan2.Init.NominalPrescaler = 5;
   hfdcan2.Init.NominalSyncJumpWidth = 1;
   hfdcan2.Init.NominalTimeSeg1 = 18;
   hfdcan2.Init.NominalTimeSeg2 = 15;
@@ -855,8 +1021,8 @@ static void MX_DMA_Init(void)
 static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
-/* USER CODE BEGIN MX_GPIO_Init_1 */
-/* USER CODE END MX_GPIO_Init_1 */
+  /* USER CODE BEGIN MX_GPIO_Init_1 */
+  /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOA_CLK_ENABLE();
@@ -885,8 +1051,8 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(CAN_MODE_SELECT_GPIO_Port, &GPIO_InitStruct);
 
-/* USER CODE BEGIN MX_GPIO_Init_2 */
-/* USER CODE END MX_GPIO_Init_2 */
+  /* USER CODE BEGIN MX_GPIO_Init_2 */
+  /* USER CODE END MX_GPIO_Init_2 */
 }
 
 /* USER CODE BEGIN 4 */
@@ -935,8 +1101,7 @@ void Error_Handler(void)
   }
   /* USER CODE END Error_Handler_Debug */
 }
-
-#ifdef  USE_FULL_ASSERT
+#ifdef USE_FULL_ASSERT
 /**
   * @brief  Reports the name of the source file and the source line number
   *         where the assert_param error has occurred.
